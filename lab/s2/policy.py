@@ -49,16 +49,48 @@ def policy_cpu(obs: Obs, mem: dict) -> int:
     return desired
 
 
-def policy_queue(obs: Obs, mem: dict) -> int:
-    """TODO (section 2, stage 6): scale on the work that is waiting, not on CPU.
+QUEUE_HEADROOM = 1.2     # run at ~83 % of capacity so Poisson noise does not grow a queue
+QUEUE_DRAIN_S = 3.0      # extra workers to clear the current backlog in about this many seconds
+QUEUE_TREND_K = 1.5      # how far to trust the recent arrival trend over one cold start
+QUEUE_DOWN_WIN_S = 5     # scale down only to the highest recommendation of the last 5 s
 
-    Things a good answer thinks about (no formula given on purpose):
-      * how much work one worker clears per decision interval
-      * workers that are still starting will help soon, but not now
-      * a burst that lasts less than one cold start
-      * scaling down too eagerly, then paying the cold start again
+
+def policy_queue(obs: Obs, mem: dict) -> int:
+    """Scale on the work that is arriving and waiting, not on CPU.
+
+    IO-bound workers sit at ~15 % CPU even when the queue explodes, so CPU never crosses the
+    HPA target. Instead:
+
+      1. arrival rate  lam ≈ served last second + growth of the queue per second.
+         (`running` in the simulator = tasks served this second.)
+      2. a worker asked for now is useful only after cold_s seconds, so size for the rate
+         expected then: lam + K · (rising slope) · cold_s. Never extrapolate a falling slope.
+      3. workers = lam_future · headroom / capacity  +  backlog / (capacity · drain_s).
+      4. desired counts ready + starting together (the controller compares it with both), so
+         workers still in cold start are counted once, not ignored and not double-counted.
+      5. scale-down hysteresis: when the recommendation drops, keep the max of the last
+         QUEUE_DOWN_WIN_S seconds, so one quiet interval does not throw away workers that just
+         paid a cold start.
     """
-    raise NotImplementedError("TODO: section 2, stage 6")
+    cap = obs.capacity
+    dt = (obs.t - mem["t"]) if "t" in mem else DECIDE_EVERY
+    dt = dt or DECIDE_EVERY
+    prev_waiting = mem.get("waiting", obs.waiting)
+    lam = max(0.0, obs.running + (obs.waiting - prev_waiting) / dt)
+    slope = (lam - mem.get("lam", lam)) / dt
+    mem.update(t=obs.t, waiting=obs.waiting, lam=lam)
+
+    lam_when_ready = lam + QUEUE_TREND_K * max(0.0, slope) * obs.cold_s
+    need = lam_when_ready * QUEUE_HEADROOM / cap + obs.waiting / (cap * QUEUE_DRAIN_S)
+    desired = max(MIN_WORKERS, math.ceil(need))
+
+    current = obs.ready + obs.starting
+    recs = [(t, d) for t, d in mem.get("recs", []) if obs.t - t <= QUEUE_DOWN_WIN_S]
+    recs.append((obs.t, desired))
+    mem["recs"] = recs
+    if desired < current:
+        desired = max(d for _, d in recs)
+    return desired
 
 
 POLICIES = {"cpu": policy_cpu, "queue": policy_queue}

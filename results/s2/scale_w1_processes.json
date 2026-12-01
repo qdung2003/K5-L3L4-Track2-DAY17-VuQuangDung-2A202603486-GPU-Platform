@@ -1,0 +1,24 @@
+{
+  "w": "w1",
+  "mode": "processes",
+  "seconds": {
+    "1": 2.4505877000046894,
+    "2": 1.4703436000272632,
+    "4": 1.3154906000709161,
+    "8": 1.3774476000107825
+  },
+  "time": 1796142243.608573,
+  "fingerprint": {
+    "python": "3.13.15",
+    "os": "Windows 11",
+    "machine": "AMD64",
+    "cpu_count": 12,
+    "node_hash": "f1a45c3a7069",
+    "time": 1796142243.6795673,
+    "torch": "2.15.0+cpu",
+    "torch_cuda": null,
+    "torch_hip": null,
+    "cuda_available": false,
+    "mps_available": false
+  }
+}

@@ -1,0 +1,15 @@
+# Section 2 · write this BEFORE `python run.py s2 matrix`. The run records when this file was saved.
+# check local suggests a worker count. Choose n_workers below before you predict.
+# matrix uses this count; an explicit --n must match it. Do not edit after measuring.
+# A number and one sentence of why. Wrong predictions cost nothing; missing reasoning does.
+#
+# Inputs measured on this laptop before predicting (one task, sequential, single core boosted):
+#   W1 one task ~0.14 s  -> 16 tasks ~2.2 s
+#   W2 one task ~0.445 s -> 16 tasks ~7.1 s
+#   W3 one task ~0.076 s -> 96 tasks ~7.3 s
+#   spawn pool of 8, empty work: ~0.30 s (+ import of lab.s2 in each child)
+#   CPU busy while running (cpu time / wall time): W1 98 %, W2 97 %, W3 6 %
+n_workers: 8
+w1_route_cost:   {threads: 1.0, processes: 3.0, async: 1.0, why: "Python thuần giữ GIL nên threads và async chạy lần lượt (~1x); processes song song thật nhưng 16 task chỉ ~2.2 s nên pool 0.3 s chiếm nhiều, cộng CPU hạ xung khi 8 nhân cùng chạy (~3x)."}
+w2_checksum:     {threads: 5.3, processes: 4.3, async: 1.0, why: "hashlib nhả GIL khi update khối 1 MB nên threads chạy song song (~8/1.5 = 5.3x); processes cũng song song nhưng tốn thêm 0.3 s khởi động pool nên thấp hơn threads (~4.3x); async không có await nên ~1x."}
+w3_remote_call:  {threads: 8.0, processes: 6.0, async: 8.0, why: "CPU chỉ bận 6%, phần lớn là chờ mạng và GIL được nhả khi I/O nên 8 thread hoặc 8 coroutine cùng chờ được (~8x); processes cũng chờ song song nhưng mất thêm ~0.3 s khởi động pool (~6x)."}

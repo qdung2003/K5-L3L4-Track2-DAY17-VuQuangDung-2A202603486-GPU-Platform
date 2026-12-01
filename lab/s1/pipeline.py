@@ -25,8 +25,8 @@ from PIL import Image
 from lab.common import DATA
 
 IMAGE_SIZE = 64          # the camera crop size used at the sorting station
-BATCH_SIZE = 16
-INFER_BATCH = 16
+BATCH_SIZE = 64          # tag "batch": 16 -> 64, more work per kernel launch; 156 steps/epoch keeps the loss guard safe
+INFER_BATCH = 256        # tag "batch": 16 -> 256, inference has no loss to protect
 NUM_WORKERS = 0
 MEAN, STD = (0.491, 0.482, 0.447), (0.247, 0.243, 0.262)
 

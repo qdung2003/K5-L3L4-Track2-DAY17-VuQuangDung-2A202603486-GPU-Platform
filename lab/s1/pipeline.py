@@ -12,15 +12,19 @@ Contract with the frozen benchmark (lab/s1/bench.py) — keep these names:
     train_one_epoch(model, opt, loader, device) -> list[float]  (per-step losses)
     prepare_for_inference(model, device) -> nn.Module
     infer_step(model, x_on_device) -> logits   (x already moved by the bench)
+
+Note: from tag "gpuprep" on, loaders yield raw uint8 32x32 images; resize + normalise run on
+the GPU inside train_one_epoch / infer_step. `run.py s1 profile` feeds loader batches straight
+into the model, so it only applies to the baseline code (which is what it is meant to profile).
 """
 from __future__ import annotations
+
+import math
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 import torchvision
-import torchvision.transforms as T
-from PIL import Image
 
 from lab.common import DATA
 
@@ -32,17 +36,64 @@ MEAN, STD = (0.491, 0.482, 0.447), (0.247, 0.243, 0.262)
 
 
 class ParcelImages(torch.utils.data.Dataset):
+    """Tag "gpuprep": keep the raw images as ONE uint8 tensor (N, 3, 32, 32).
+    Baseline did PIL resize + ToTensor + Normalize per image on the 2 Colab vCPUs (60 % of
+    inference time was outside the model). Now the CPU only slices batches; the GPU resizes."""
+
     def __init__(self, split: str):
         d = np.load(DATA / "cifar10k.npz")
-        self.x, self.y = d[f"x_{split}"], d[f"y_{split}"]
-        self.tf = T.Compose([T.ToTensor(), T.Normalize(MEAN, STD)])
+        self.x = torch.from_numpy(d[f"x_{split}"]).permute(0, 3, 1, 2).contiguous()
+        self.y = torch.from_numpy(d[f"y_{split}"]).long()
 
     def __len__(self):
         return len(self.y)
 
     def __getitem__(self, i):
-        img = Image.fromarray(self.x[i]).resize((IMAGE_SIZE, IMAGE_SIZE), Image.BILINEAR)
-        return self.tf(img), int(self.y[i])
+        return self.x[i], self.y[i]
+
+
+class BatchLoader:
+    """Yields whole (x_uint8, y) batches by slicing the tensor: no per-image Python work,
+    and uint8 crosses PCIe at 1/4 the bytes of float32 (and 1/4 the pixels of a 64x64 crop)."""
+
+    def __init__(self, dataset: ParcelImages, batch_size: int, shuffle: bool):
+        self.dataset, self.batch_size, self.shuffle = dataset, batch_size, shuffle
+
+    def __len__(self):
+        return math.ceil(len(self.dataset) / self.batch_size)
+
+    def __iter__(self):
+        n = len(self.dataset)
+        idx = torch.randperm(n) if self.shuffle else None
+        for i in range(0, n, self.batch_size):
+            if idx is None:
+                yield self.dataset.x[i:i + self.batch_size], self.dataset.y[i:i + self.batch_size]
+            else:
+                j = idx[i:i + self.batch_size]
+                yield self.dataset.x[j], self.dataset.y[j]
+
+
+_NORM: dict = {}
+
+
+def prep(x: torch.Tensor) -> torch.Tensor:
+    """uint8 (B, 3, 32, 32) already on the device -> normalised float (B, 3, 64, 64).
+
+    Reproduces the PIL reference so predictions do not move:
+      * PIL BILINEAR when enlarging == bilinear with align_corners=False;
+      * PIL resizes in two passes, horizontal then vertical, storing uint8 after each pass
+        and rounding half up -> do the same: width pass, floor(v + .5), height pass, floor(v + .5)."""
+    key = x.device
+    if key not in _NORM:   # cache: building the constants every batch would copy host->device each time
+        _NORM[key] = (torch.tensor(MEAN, device=x.device).view(1, 3, 1, 1) * 255,
+                      torch.tensor(STD, device=x.device).view(1, 3, 1, 1) * 255)
+    mean, std = _NORM[key]
+    h = x.shape[-2]
+    x = F.interpolate(x.float(), size=(h, IMAGE_SIZE), mode="bilinear", align_corners=False)
+    x = (x + 0.5).floor_().clamp_(0, 255)
+    x = F.interpolate(x, size=(IMAGE_SIZE, IMAGE_SIZE), mode="bilinear", align_corners=False)
+    x = (x + 0.5).floor_().clamp_(0, 255)
+    return (x - mean) / std
 
 
 def build_model() -> torch.nn.Module:
@@ -54,20 +105,18 @@ def make_optimizer(model):
 
 
 def train_loader():
-    return torch.utils.data.DataLoader(ParcelImages("train"), batch_size=BATCH_SIZE,
-                                       shuffle=True, num_workers=NUM_WORKERS)
+    return BatchLoader(ParcelImages("train"), BATCH_SIZE, shuffle=True)
 
 
 def infer_loader():
-    return torch.utils.data.DataLoader(ParcelImages("test"), batch_size=INFER_BATCH,
-                                       shuffle=False, num_workers=NUM_WORKERS)
+    return BatchLoader(ParcelImages("test"), INFER_BATCH, shuffle=False)
 
 
 def train_one_epoch(model, opt, loader, device) -> list[float]:
     model.train()
     losses = []
     for step, (x, y) in enumerate(loader):
-        x, y = x.to(device), y.to(device)
+        x, y = prep(x.to(device)), y.to(device)
         loss = F.cross_entropy(model(x), y)
         opt.zero_grad()
         loss.backward()
@@ -84,4 +133,4 @@ def prepare_for_inference(model, device):
 
 @torch.no_grad()
 def infer_step(model, x):
-    return model(x)
+    return model(prep(x))

@@ -1,0 +1,36 @@
+# Tier "classifier" · scaling and disruption rules.
+# Scale on requests waiting/in flight per pod (exported by the server, read through Prometheus Adapter),
+# NOT on CPU or GPU utilisation: S2 showed a CPU-based HPA never reacted (p95 wait 185 s vs 1.0 s on queue).
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: parcel-classifier
+  namespace: logix-sorting
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: parcel-classifier}
+  minReplicas: 2                   # HA + a GPU pod needs ~90 s to become Ready: 600 rps × 90 s = 54,000 requests
+  maxReplicas: 4
+  metrics:
+    - type: Pods
+      pods:
+        metric: {name: inference_inflight_requests}
+        target: {type: AverageValue, averageValue: "10"}   # ≈ ρ 0.6 × (800 rps × 0.02 s) per replica
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - {type: Pods, value: 2, periodSeconds: 30}
+    scaleDown:
+      stabilizationWindowSeconds: 600  # do not give back a GPU pod that just paid its cold start
+      policies:
+        - {type: Pods, value: 1, periodSeconds: 120}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: parcel-classifier
+  namespace: logix-sorting
+spec:
+  minAvailable: 1                  # node drains/upgrades never take both replicas at once
+  selector:
+    matchLabels: {app: parcel-classifier}

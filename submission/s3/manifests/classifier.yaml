@@ -1,0 +1,62 @@
+# Tier "classifier" (GPU) · the tier that matters most: it owns the GPU and the 200 ms SLO.
+# Serves the S1 "sync" build: fp16 + channels_last, dynamic batching (max 64 images or 5 ms).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: parcel-classifier
+  namespace: logix-sorting
+  labels: {app: parcel-classifier, tier: classifier}
+spec:
+  replicas: 2                      # design.yaml: replicas_peak = replicas_min = 2
+  selector:
+    matchLabels: {app: parcel-classifier}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}   # never drop below 2 ready replicas during a rollout
+  template:
+    metadata:
+      labels: {app: parcel-classifier, tier: classifier}
+    spec:
+      nodeSelector:
+        node.kubernetes.io/instance-type: g4dn.xlarge  # 1 × T4, the GPU measured in S1
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+      affinity:
+        podAntiAffinity:            # the two replicas never share a node: one node loss keeps 1 replica alive
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {app: parcel-classifier}
+              topologyKey: kubernetes.io/hostname
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: server
+          image: registry.example.com/logix-vn/parcel-classifier:sync-570e755
+          args: ["--weights", "/models/resnet18.pt", "--fp16", "--channels-last",
+                 "--max-batch", "64", "--max-wait-ms", "5", "--port", "8080"]
+          ports:
+            - {name: http, containerPort: 8080}
+          resources:
+            requests: {cpu: "3", memory: 8Gi, nvidia.com/gpu: 1}
+            limits: {memory: 12Gi, nvidia.com/gpu: 1}
+          startupProbe:             # covers image pull + CUDA init + model load (~90 s) without liveness killing it
+            httpGet: {path: /ready, port: http}
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:           # /ready returns 200 only after the weights are on the GPU AND one warm-up batch ran
+            httpGet: {path: /ready, port: http}
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /live, port: http}
+            periodSeconds: 10
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: parcel-classifier
+  namespace: logix-sorting
+spec:
+  selector: {app: parcel-classifier}
+  ports:
+    - {name: http, port: 80, targetPort: http}

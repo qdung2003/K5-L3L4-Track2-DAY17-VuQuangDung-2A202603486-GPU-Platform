@@ -1,0 +1,71 @@
+# Section 3 · machine-readable half of the design. The checker recomputes every number here.
+# The WHY lives in DESIGN.md. Assumptions chosen by the student: 600 rps peak, SLO p95 200 ms, AWS g4dn.xlarge.
+app:
+  name: "LogiX-VN parcel classifier · 100 sorting stations"
+  one_line: "Camera ở mỗi trạm chụp từng kiện trên bang chuyền; model ResNet-18 (đúng model ở ①) trả nhãn để cần gạt đẩy kiện vào đúng làn."
+load:
+  peak_rps: 600       # λ peak
+  peak_to_avg: 3      # 200 rps trung bình
+  slo_p95_ms: 200
+  assumption_why: "100 trạm × ~2 kiện/s (bang chuyền 0.5 m/s, kiện cách ~25 cm) = 200 rps trung bình; peak ×3 khi đầu ca/dỡ xe tải và mùa sale. SLO 200 ms: cần gạt cách camera ~0.3 m → ~600 ms tổng, dành 200 ms cho AI, còn lại cho mạng và PLC."
+tiers:
+  - name: ingest
+    kind: Deployment
+    bound: cpu          # giải mã JPEG + crop 32×32 bằng Python/OpenCV trên CPU
+    load_share: 1.0
+    per_replica_rps: 160  # giả định ~10 ms CPU/ảnh/process; 2 process/pod × 100 × hiệu suất 0.83 (S(2)=1.67 ở ②)
+    target_util: 0.6
+    replicas_peak: 7      # ceil(600 / (160 × 0.6))
+    replicas_min: 3       # ceil(200 / (160 × 0.6)) ở tải trung bình
+    latency_s: 0.02
+    in_flight: 12         # L = 600 × 0.02
+    cold_start_s: 5
+    scale_signal: cpu     # tầng này CPU-bound thật nên CPU phản ánh đúng tải (khác tầng IO, xem ②)
+    gpu: {type: none, per_replica: 0, sharing: none}
+  - name: classifier
+    kind: Deployment
+    bound: gpu
+    load_share: 1.0
+    per_replica_rps: 800  # GPU đo được 26944 img/s (≈45× peak), nên trần là server Python nhận/trả request trên 4 vCPU của g4dn.xlarge, giả định ~1.2 ms CPU/request
+    target_util: 0.6
+    replicas_peak: 2      # ceil(600 / (800 × 0.6))
+    replicas_min: 2       # giữ 2 kể cả lúc thấp điểm: HA và vì cold start pod GPU ~90 s
+    latency_s: 0.02       # chờ gom batch ≤ 5 ms + tính ~3 ms + overhead
+    in_flight: 12         # L = 600 × 0.02
+    cold_start_s: 90      # pod trên node GPU có sẵn: pull image + CUDA init + nạp model (riêng phần nạp model + batch đầu đo ở ① = 0.21 s)
+    scale_signal: queue_depth
+    gpu: {type: T4, per_replica: 1, sharing: dedicated}
+  - name: result-sink
+    kind: Deployment
+    bound: io             # ghi nhãn vào DB/hàng đợi báo cáo, nằm ngoài đường SLO
+    load_share: 1.0
+    per_replica_rps: 800  # 1 process asyncio, ~30 ms/ghi, giới hạn 32 request đồng thời (như W3/run_async ở ②)
+    target_util: 0.6
+    replicas_peak: 2      # ceil(600 / (800 × 0.6))
+    replicas_min: 2
+    latency_s: 0.03
+    in_flight: 18         # L = 600 × 0.03
+    cold_start_s: 5
+    scale_signal: queue_depth   # ② cho thấy CPU không phản ánh hàng đợi IO
+    gpu: {type: none, per_replica: 0, sharing: none}
+evidence:             # copied from results/s1.json and results/s2.json
+  from_s1: {X_gpu_img_s: 26944.07, T_cold_s: 0.207}
+  from_s2: {queue_policy_p95_wait_s: 1.0, cpu_policy_p95_wait_s: 185.0}
+cost:
+  gpu_hour_usd: 0.526          # AWS g4dn.xlarge on-demand (1 × T4), us-east-1
+  gpu_hours_per_day_min: 48    # 2 replica × 24 h
+  gpu_hours_per_day_peak: 48   # peak cũng chỉ cần 2 replica
+  usd_per_1k_requests: 0.002   # toàn hạ tầng $34.41/ngày (GPU $25.25 + ingest c6i.large $8.16 + sink t3.small $1.00) / 17.28 triệu request/ngày
+failure_modes:
+  - what: "Camera một trạm bị mờ/ngược sáng: model vẫn trả nhãn nhưng sai"
+    detect: "Tỉ lệ ảnh có softmax max < 0.5 theo từng trạm và độ sáng trung bình ảnh (Prometheus, theo station_id)"
+    respond: "Vượt ngưỡng thì trạm đó tự chuyển kiện sang làn kiểm tra thủ công và báo kỹ thuật trạm; các trạm khác không bị ảnh hưởng"
+  - what: "Đầu ca hoặc dỡ xe tải: tải tăng ~3× trong vài phút"
+    detect: "Hàng đợi ingest và tuổi request cũ nhất; p95 latency end-to-end > 150 ms"
+    respond: "Ingest scale theo CPU và thêm lịch scale trước mỗi ca 10 phút; classifier luôn giữ 2 replica nên không phải chờ cold start GPU ~90 s"
+  - what: "Mất một node GPU (lỗi Xid/driver hoặc node bị thay)"
+    detect: "readinessProbe fail, DCGM Xid errors, tỉ lệ 5xx tăng"
+    respond: "Replica còn lại gánh 600 rps (dưới trần 800); PDB minAvailable 1 và anti-affinity 2 node; nếu mất cả hai thì trạm chuyển kiện sang làn thủ công"
+  - what: "Bao bì/nhãn mới (mùa Tết) làm độ chính xác giảm dần"
+    detect: "So nhãn model với 1% kiện được kiểm thủ công mỗi ngày"
+    respond: "Rollback về model cũ bằng image tag; gom ảnh sai để train lại"

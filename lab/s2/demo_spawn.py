@@ -2,18 +2,30 @@
 
 Works on some Linux setups, breaks on Windows/macOS. Read the error, then fix THIS file
 so it works everywhere. Do not change the start method.
+
+Why it broke: under `spawn`, every child process starts a fresh Python interpreter and
+re-imports this module (as `__mp_main__`) to find `square`. Without a main guard the
+re-import ran the module-level pool code again inside each child, so every child tried
+to start its own pool -> RuntimeError "An attempt has been made to start a new process
+before the current process has finished its bootstrapping phase".
+Fix: keep only definitions at module level; put the code that starts processes behind
+`if __name__ == "__main__":`, which is True in the parent and False in the children.
 """
 import multiprocessing as mp
 import os
 from concurrent.futures import ProcessPoolExecutor
-
-mp.set_start_method("spawn", force=True)
 
 
 def square(x):
     return x * x
 
 
-print(f"pid {os.getpid()} starting a pool")
-with ProcessPoolExecutor(2) as pool:
-    print(list(pool.map(square, range(8))))
+def main():
+    print(f"pid {os.getpid()} starting a pool")
+    with ProcessPoolExecutor(2) as pool:
+        print(list(pool.map(square, range(8))))
+
+
+if __name__ == "__main__":
+    mp.set_start_method("spawn", force=True)
+    main()

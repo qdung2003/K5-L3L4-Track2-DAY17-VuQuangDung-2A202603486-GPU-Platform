@@ -65,12 +65,14 @@ class BatchLoader:
     def __iter__(self):
         n = len(self.dataset)
         idx = torch.randperm(n) if self.shuffle else None
+        pin = torch.cuda.is_available()   # tag "pin": page-locked host memory -> async DMA copy
         for i in range(0, n, self.batch_size):
             if idx is None:
-                yield self.dataset.x[i:i + self.batch_size], self.dataset.y[i:i + self.batch_size]
+                x, y = self.dataset.x[i:i + self.batch_size], self.dataset.y[i:i + self.batch_size]
             else:
                 j = idx[i:i + self.batch_size]
-                yield self.dataset.x[j], self.dataset.y[j]
+                x, y = self.dataset.x[j], self.dataset.y[j]
+            yield (x.pin_memory(), y.pin_memory()) if pin else (x, y)
 
 
 _NORM: dict = {}
@@ -122,7 +124,7 @@ def train_one_epoch(model, opt, loader, device) -> list[float]:
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     losses = []
     for step, (x, y) in enumerate(loader):
-        x, y = prep(x.to(device)), y.to(device)
+        x, y = prep(x.to(device, non_blocking=True)), y.to(device, non_blocking=True)
         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
             loss = F.cross_entropy(model(x), y)
         opt.zero_grad()

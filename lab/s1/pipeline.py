@@ -93,11 +93,13 @@ def prep(x: torch.Tensor) -> torch.Tensor:
     x = (x + 0.5).floor_().clamp_(0, 255)
     x = F.interpolate(x, size=(IMAGE_SIZE, IMAGE_SIZE), mode="bilinear", align_corners=False)
     x = (x + 0.5).floor_().clamp_(0, 255)
-    return (x - mean) / std
+    # tag "chlast": hand the convs NHWC input, the layout fp16 tensor-core kernels want
+    return ((x - mean) / std).contiguous(memory_format=torch.channels_last)
 
 
 def build_model() -> torch.nn.Module:
-    return torchvision.models.resnet18(num_classes=10)
+    # tag "chlast": NHWC weights; without fp16 this usually does not help, with tensor cores it can
+    return torchvision.models.resnet18(num_classes=10).to(memory_format=torch.channels_last)
 
 
 def make_optimizer(model):

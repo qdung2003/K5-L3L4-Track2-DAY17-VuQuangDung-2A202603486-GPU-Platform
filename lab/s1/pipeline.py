@@ -114,13 +114,19 @@ def infer_loader():
 
 def train_one_epoch(model, opt, loader, device) -> list[float]:
     model.train()
+    # tag "amp": fp16 matmul/conv on the T4 tensor cores; weights and the optimizer stay fp32.
+    # GradScaler multiplies the loss so small fp16 gradients do not underflow to zero.
+    use_amp = device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     losses = []
     for step, (x, y) in enumerate(loader):
         x, y = prep(x.to(device)), y.to(device)
-        loss = F.cross_entropy(model(x), y)
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+            loss = F.cross_entropy(model(x), y)
         opt.zero_grad()
-        loss.backward()
-        opt.step()
+        scaler.scale(loss).backward()
+        scaler.step(opt)
+        scaler.update()
         losses.append(loss.item())
         if step % 100 == 0:
             print(f"  step {step:4d}  loss {np.mean(losses[-100:]):.3f}")
@@ -128,9 +134,11 @@ def train_one_epoch(model, opt, loader, device) -> list[float]:
 
 
 def prepare_for_inference(model, device):
-    return model.to(device).eval()
+    model = model.to(device).eval()
+    # tag "amp": serve in fp16 (tensor cores, half the memory traffic); CPU keeps fp32
+    return model.half() if device.type == "cuda" else model
 
 
 @torch.no_grad()
 def infer_step(model, x):
-    return model(prep(x))
+    return model(prep(x).to(next(model.parameters()).dtype))
